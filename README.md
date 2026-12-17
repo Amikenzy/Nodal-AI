@@ -503,6 +503,8 @@ Runnable scripts in `scripts/examples/` demonstrate each `TaskType` with real pa
 npx ts-node scripts/examples/<script>.ts
 ```
 
+For short snippets covering one task each (pay an x402 API, cap spending per asset, require approval, paywall an Express route and more), see the [Cookbook](./docs/cookbook/index.md).
+
 ### `send_xlm.ts` — stellar_payment
 
 Sends 1 XLM to a recipient account on testnet.
