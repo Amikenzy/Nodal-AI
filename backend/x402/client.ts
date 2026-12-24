@@ -437,11 +437,7 @@ export class X402FetchClient {
    * @param options - Per-call limits.
    * @returns The final response and optional settlement details.
    */
-  async fetch(
-    url: string | URL,
-    init?: RequestInit,
-    options: X402FetchOptions = {}
-  ): Promise<X402FetchResult> {
+  async fetch(url: string | URL, init?: RequestInit, category?: string): Promise<X402FetchResult> {
     const urlStr = url instanceof URL ? url.toString() : url;
     const replayInit = await toReplayableInit(init);
 
@@ -495,9 +491,14 @@ export class X402FetchClient {
     assertPayToAllowed(chosen.payTo, this.agentAddress);
 
     // ── 5. Reserve spend ─────────────────────────────────────────────────────
+    const extraCategory =
+      chosen.extra && typeof (chosen.extra as Record<string, unknown>).category === 'string'
+        ? ((chosen.extra as Record<string, unknown>).category as string)
+        : undefined;
     const reservationId = spendingTracker.reserve(
-      fromStroops(amountStroops),
-      assetKeyForPaymentAsset(chosen.asset)
+      chosen.amount,
+      assetKeyForPaymentAsset(chosen.asset),
+      category ?? extraCategory
     );
 
     let paymentPayload;

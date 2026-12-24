@@ -46,6 +46,7 @@ export default defineConfig({
 
     nav: [
       { text: 'Guide', link: '/guide/introduction' },
+      { text: 'Cookbook', link: '/cookbook/' },
       { text: 'API Reference', link: '/guide/api-reference' },
       { text: 'Design', link: '/guide/design' }
     ],
@@ -81,6 +82,7 @@ export default defineConfig({
             { text: 'Planning & Confirmation', link: '/guide/planning' },
             { text: 'Triggers', link: '/guide/triggers' },
             { text: 'Approvals', link: '/guide/approvals' },
+            { text: 'Chat Approvals', link: '/guide/chat-approvals' },
             { text: 'Tutorial: MCP Client', link: '/tutorials/mcp-client' },
             { text: 'Tutorial: Escrow Trigger', link: '/tutorials/trigger-escrow-release' }
           ]
