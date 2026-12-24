@@ -1334,6 +1334,15 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       expiresAt: new Date(approval.expiresAt).toISOString(),
       ...(destinationUrl ? { destinationUrl } : {}),
     });
+    // Interactive Approve/Deny in Telegram / Slack / Discord, when configured.
+    // Not rate limited like the alert above: every hold must reach an approver.
+    void notifyApprovalChannels({
+      ...approval,
+      correlationId: approval.correlationId ?? null,
+      status: 'pending_approval',
+      decidedAt: null,
+      decidedBy: null,
+    });
     return result;
   }
 
