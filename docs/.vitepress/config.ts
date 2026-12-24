@@ -227,6 +227,7 @@ export default defineConfig({
 
     nav: [
       { text: 'Guide', link: '/guide/introduction' },
+      { text: 'Cookbook', link: '/cookbook/' },
       { text: 'API Reference', link: '/guide/api-reference' },
       { text: 'Design', link: '/guide/design' }
     ],
