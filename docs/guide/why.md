@@ -1,3 +1,7 @@
+---
+description: "Why use Nodal AI for agent payments on Stellar."
+---
+
 # Why Nodal AI?
 
 Nodal AI gives an AI agent a Stellar account it can pay from, with guardrails
