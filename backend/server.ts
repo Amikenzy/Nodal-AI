@@ -44,14 +44,8 @@ const log = createLogger("health-server");
 import * as http from 'http';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { config, getAdminApiToken } from './config';
-import {
-  getResults,
-  getReceipt,
-  listReceipts,
-  getSpendingExportRows,
-  formatSpendingCsv,
-  type PendingApproval,
-} from './persistence';
+import { explorerLinksFor } from './explorer';
+import { getResults, type PendingApproval } from './persistence';
 import { horizonServer, sorobanServer } from './rpc_client';
 import { db } from './db/client';
 import { handleError } from './middleware/error_handler';
@@ -63,8 +57,12 @@ import { metricsRegistry, renderMetrics, spendingWindowTotal } from './metrics';
 import { pauseAgent, resumeAgent, isPaused, pauseSubAgent, resumeSubAgent } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
-import { getOnChainPolicy, getTreasury } from './policy_account';
-import { renderReceiptPdf } from './receipts';
+import { getOnChainPolicy } from './policy_account';
+import {
+  DecisionExecutor,
+  getChatApprovalIntegrations,
+  type ChatHandlerResponse,
+} from './chat_approvals';
 
 const log = createLogger('health-server');
 
@@ -276,6 +274,8 @@ function buildSpendingUsage(): SpendingUsage[] {
 }
 
 const HEALTH_PATH = '/health';
+const LIVEZ_PATH = '/livez';
+const READYZ_PATH = '/readyz';
 const STATUS_PATH = '/status';
 const SPENDING_PATH = '/spending';
 const METRICS_PATH = '/metrics';
@@ -314,6 +314,29 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
     // ── CORS preflight (#966) ─────────────────────────────────────────────
     // Applied before any route so every path answers OPTIONS the same way.
     if (applyCors(req, res)) return;
+
+    // ── GET /livez ─────────────────────────────────────────────────────────
+    // Liveness: the event loop answers. Never probes external dependencies,
+    // so a Horizon outage does not make Kubernetes restart every pod.
+    if (req.method === 'GET' && isPath(req, LIVEZ_PATH)) {
+      sendProbe(res, 200, { status: 'ok' });
+      return;
+    }
+
+    // ── GET /readyz ────────────────────────────────────────────────────────
+    // Readiness: local state needed to serve requests (the database). Remote
+    // RPC health stays on /health so a network blip does not drain traffic.
+    if (req.method === 'GET' && isPath(req, READYZ_PATH)) {
+      void checkDatabase().then(
+        (database) =>
+          sendProbe(res, database === 'up' ? 200 : 503, {
+            status: database === 'up' ? 'ok' : 'unavailable',
+            components: { database },
+          }),
+        () => sendProbe(res, 503, { status: 'unavailable' })
+      );
+      return;
+    }
 
     // ── GET /health ────────────────────────────────────────────────────────
     if (req.method === 'GET' && isPath(req, HEALTH_PATH)) {
@@ -463,6 +486,14 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
         return;
       }
       void handleStream(req, res, agent);
+      return;
+    }
+
+    // ── POST /integrations/{telegram,slack,discord} ────────────────────────
+    // Chat approval callbacks. Each platform authenticates its own requests
+    // (secret header / signing secret / Ed25519), so no Bearer token here.
+    if (req.method === 'POST' && req.url?.startsWith(INTEGRATIONS_PREFIX)) {
+      void handleChatIntegration(req, res, agent);
       return;
     }
 
@@ -694,6 +725,16 @@ export function startHealthServer(agent?: PayFiAgent): http.Server {
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
 
+function sendProbe(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
 async function handleHealth(_req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   try {
     // Probed concurrently: run serially and a slow Horizon delays the Soroban
@@ -792,7 +833,12 @@ function handleResults(req: http.IncomingMessage, res: http.ServerResponse, url:
       MAX_RESULTS_LIMIT
     );
     const offset = parseNonNegativeInt(url.searchParams.get('offset'), 0);
-    const body = JSON.stringify({ results: getResults(limit, offset) });
+    // explorerUrl is derived on read so rows persisted before it existed get links too.
+    const results = getResults(limit, offset).map((r) => ({
+      ...explorerLinksFor(config.STELLAR_NETWORK, r.data),
+      ...r,
+    }));
+    const body = JSON.stringify({ results });
 
     res.writeHead(200, {
       'Content-Type': 'application/json',
@@ -833,6 +879,98 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
     });
     req.on('error', reject);
   });
+}
+
+const INTEGRATIONS_PREFIX = '/integrations/';
+const MAX_INTEGRATION_BODY_BYTES = 256 * 1024;
+
+/** Read the raw request body (signature checks need the exact bytes). */
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** One executor per agent so concurrent presses across platforms are collapsed. */
+const chatExecutors = new WeakMap<PayFiAgent, DecisionExecutor>();
+
+/**
+ * POST /integrations/telegram/webhook, /integrations/slack/interactions,
+ * /integrations/discord/interactions — Approve/Deny callbacks from chat.
+ */
+async function handleChatIntegration(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  agent: PayFiAgent | undefined
+): Promise<void> {
+  const reply = (r: ChatHandlerResponse): void => {
+    res.writeHead(r.status, {
+      'Content-Type': r.contentType ?? 'text/plain',
+      'Content-Length': Buffer.byteLength(r.body),
+    });
+    res.end(r.body);
+    r.followUp?.catch((err: unknown) =>
+      log.error({ msg: 'Chat approval follow-up failed', error: String(err) })
+    );
+  };
+  const json = (status: number, body: unknown): ChatHandlerResponse => ({
+    status,
+    body: JSON.stringify(body),
+    contentType: 'application/json',
+  });
+
+  const path = (req.url ?? '').split('?')[0];
+  const integrations = getChatApprovalIntegrations();
+  const target =
+    path === '/integrations/telegram/webhook'
+      ? integrations.telegram
+      : path === '/integrations/slack/interactions'
+        ? integrations.slack
+        : path === '/integrations/discord/interactions'
+          ? integrations.discord
+          : undefined;
+  if (!target) {
+    reply(json(404, { error: 'Not found' }));
+    return;
+  }
+  if (!agent) {
+    reply(json(503, { error: 'Agent not available' }));
+    return;
+  }
+
+  let raw: string;
+  try {
+    raw = await readRawBody(req, MAX_INTEGRATION_BODY_BYTES);
+  } catch {
+    reply(json(413, { error: 'Body too large' }));
+    return;
+  }
+
+  let executor = chatExecutors.get(agent);
+  if (!executor) {
+    executor = new DecisionExecutor(agent, config.CHAT_APPROVAL_SIGNING_SECRET ?? '');
+    chatExecutors.set(agent, executor);
+  }
+
+  if (target === integrations.telegram && integrations.telegram) {
+    reply(integrations.telegram.handleUpdate(raw, req.headers, executor));
+  } else if (target === integrations.slack && integrations.slack) {
+    reply(integrations.slack.handleInteraction(raw, req.headers, executor));
+  } else if (integrations.discord) {
+    reply(integrations.discord.handleInteraction(raw, req.headers, executor));
+  }
 }
 
 /**

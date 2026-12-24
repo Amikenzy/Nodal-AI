@@ -116,6 +116,7 @@ import { createLogger, generateCorrelationId } from './utils/logger';
 import { spendingTracker, assetKey } from './spending_tracker';
 import { toStroops, tryToStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
 import { alertApprovalPending, failureAlerts } from './alerts';
+import { explorerAccountUrl, explorerLinksFor } from './explorer';
 import { dispatchWebhook } from './webhook';
 import { createAgentSigner, Signer } from './signer';
 import { isPaused, isAgentPaused } from './kill_switch';
@@ -729,6 +730,10 @@ export interface AgentResult {
   pendingApproval?: boolean;
   /** Wall-clock time in milliseconds spent executing the task (from dispatch to completion/failure). */
   durationMs?: number;
+  /** Block-explorer link for `data.txHash` on the configured network (absent on futurenet). */
+  explorerUrl?: string;
+  /** Block-explorer links for `data.txHashes` (batch payments), in order. */
+  explorerUrls?: string[];
   /**
    * Zero-based position of the task within the {@link PayFiAgent.runSequence}
    * call that produced this result. Because `runSequence` stops at the first
@@ -1385,11 +1390,27 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       correlationId,
     };
     void dispatchWebhook(result);
+    const p = (task.payload ?? {}) as Record<string, unknown>;
+    const destination = p.destination ?? p.payTo;
+    const destinationUrl =
+      typeof destination === 'string'
+        ? explorerAccountUrl(config.STELLAR_NETWORK, destination)
+        : null;
     alertApprovalPending({
       approvalId: approval.id,
       taskType: task.type,
       amount,
       expiresAt: new Date(approval.expiresAt).toISOString(),
+      ...(destinationUrl ? { destinationUrl } : {}),
+    });
+    // Interactive Approve/Deny in Telegram / Slack / Discord, when configured.
+    // Not rate limited like the alert above: every hold must reach an approver.
+    void notifyApprovalChannels({
+      ...approval,
+      correlationId: approval.correlationId ?? null,
+      status: 'pending_approval',
+      decidedAt: null,
+      decidedBy: null,
     });
     return result;
   }
@@ -1988,8 +2009,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           data,
           correlationId,
           durationMs,
-          ...(approvalId ? { approvalId } : {}),
-          ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+          ...explorerLinksFor(config.STELLAR_NETWORK, data),
         };
 
         // Signed payment receipt for settled value-moving tasks (#1147).
